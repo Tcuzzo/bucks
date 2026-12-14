@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -340,5 +343,170 @@ func TestRunSummary_DispatchedFromRun(t *testing.T) {
 	}
 	if !strings.Contains(got, envChatBaseURL) {
 		t.Errorf("dispatch no-backend message should name %s; output:\n%s", envChatBaseURL, got)
+	}
+}
+
+func saveSummaryTestConfig(t *testing.T, capital string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "bucks.yaml")
+	const pass = "summary-strict-pass"
+	want := validSetupResult(t)
+	want.Playbook.Capital = orders.MustParseDecimal(capital)
+	if err := SaveSetup(want, configPath, pass, secrets.ForceFileBackend()); err != nil {
+		t.Fatalf("SaveSetup: %v", err)
+	}
+	return configPath, pass
+}
+
+func decodeSummaryJSON(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("expected valid JSON output, got error %v; raw:\n%s", err, raw)
+	}
+	return payload
+}
+
+// TestRunSummary_LoopbackHealthy_DefaultStrictAndJSON proves that against a real
+// loopback HTTP server returning a healthy summary, default mode, --strict, and
+// --json all succeed with exit 0 and report summary_state="available".
+func TestRunSummary_LoopbackHealthy_DefaultStrictAndJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/generate" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"response": "Here's where you stand today: equity is 43210 on paper with zero open positions.",
+		})
+	}))
+	defer srv.Close()
+
+	configPath, pass := saveSummaryTestConfig(t, "43210")
+	t.Setenv(envChatProvider, "")
+	t.Setenv(envChatBaseURL, srv.URL)
+	t.Setenv(envChatKey, "")
+	t.Setenv(envChatModel, "test-model")
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantJSON bool
+	}{
+		{name: "default", args: []string{"summary", "--config", configPath}},
+		{name: "strict", args: []string{"summary", "--config", configPath, "--strict"}},
+		{name: "json", args: []string{"summary", "--config", configPath, "--json"}, wantJSON: true},
+		{name: "strict_json", args: []string{"summary", "--config", configPath, "--strict", "--json"}, wantJSON: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			restore := swapSummaryRuntime(
+				&out,
+				envSummaryBackends,
+				func() string { return configPath },
+				func() string { return pass },
+				func() []secrets.Option { return []secrets.Option{secrets.ForceFileBackend()} },
+			)
+			defer restore()
+
+			if err := run(tc.args); err != nil {
+				t.Fatalf("run(%v) returned error on healthy backend: %v", tc.args, err)
+			}
+			got := out.String()
+			if tc.wantJSON {
+				payload := decodeSummaryJSON(t, got)
+				if payload["summary_state"] != "available" {
+					t.Fatalf("summary_state = %v, want %q; raw:\n%s", payload["summary_state"], "available", got)
+				}
+				summaryText, _ := payload["summary"].(string)
+				if !strings.Contains(summaryText, "43210") {
+					t.Fatalf("JSON summary missing grounded equity 43210; raw:\n%s", got)
+				}
+			} else if !strings.Contains(got, "43210") {
+				t.Fatalf("text summary missing grounded equity 43210; raw:\n%s", got)
+			}
+		})
+	}
+}
+
+// TestRunSummary_LoopbackUnavailable_503AndConnectionRefused proves that when the
+// summary backend fails (HTTP 503 or connection refused), default mode stays friendly
+// (exit 0), --strict exits non-zero, and --json reports summary_state="unavailable".
+func TestRunSummary_LoopbackUnavailable_503AndConnectionRefused(t *testing.T) {
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "backend overloaded", http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	configPath, pass := saveSummaryTestConfig(t, "43210")
+
+	for _, envCase := range []struct {
+		name    string
+		baseURL string
+	}{
+		{name: "http_503", baseURL: srv503.URL},
+		{name: "connection_refused", baseURL: closedURL},
+		{name: "no_backend_configured", baseURL: ""},
+	} {
+		t.Run(envCase.name, func(t *testing.T) {
+			t.Setenv(envChatProvider, "")
+			t.Setenv(envChatBaseURL, envCase.baseURL)
+			t.Setenv(envChatKey, "")
+
+			runCase := func(args []string) (string, error) {
+				var out bytes.Buffer
+				restore := swapSummaryRuntime(
+					&out,
+					envSummaryBackends,
+					func() string { return configPath },
+					func() string { return pass },
+					func() []secrets.Option { return []secrets.Option{secrets.ForceFileBackend()} },
+				)
+				defer restore()
+				err := run(args)
+				return out.String(), err
+			}
+
+			// Default mode: stays friendly and exits 0.
+			got, err := runCase([]string{"summary", "--config", configPath})
+			if err != nil {
+				t.Fatalf("default mode should stay friendly (exit 0), got err: %v; out:\n%s", err, got)
+			}
+			if strings.TrimSpace(got) == "" {
+				t.Fatalf("default mode should print a friendly unavailability explanation, got empty output")
+			}
+
+			// --strict: exits non-zero when summary is unavailable.
+			gotStrict, errStrict := runCase([]string{"summary", "--config", configPath, "--strict"})
+			if errStrict == nil {
+				t.Fatalf("--strict must return non-nil error when summary is unavailable; out:\n%s", gotStrict)
+			}
+
+			// --json (without --strict): exits 0 and reports summary_state="unavailable".
+			gotJSON, errJSON := runCase([]string{"summary", "--config", configPath, "--json"})
+			if errJSON != nil {
+				t.Fatalf("--json without --strict should exit 0, got err: %v; out:\n%s", errJSON, gotJSON)
+			}
+			payload := decodeSummaryJSON(t, gotJSON)
+			if payload["summary_state"] != "unavailable" {
+				t.Fatalf("summary_state = %v, want %q; raw:\n%s", payload["summary_state"], "unavailable", gotJSON)
+			}
+
+			// --strict --json: exits non-zero AND emits summary_state="unavailable" JSON.
+			gotStrictJSON, errStrictJSON := runCase([]string{"summary", "--config", configPath, "--strict", "--json"})
+			if errStrictJSON == nil {
+				t.Fatalf("--strict --json must return non-nil error when summary is unavailable; out:\n%s", gotStrictJSON)
+			}
+			strictPayload := decodeSummaryJSON(t, gotStrictJSON)
+			if strictPayload["summary_state"] != "unavailable" {
+				t.Fatalf("strict JSON summary_state = %v, want %q; raw:\n%s", strictPayload["summary_state"], "unavailable", gotStrictJSON)
+			}
+		})
 	}
 }

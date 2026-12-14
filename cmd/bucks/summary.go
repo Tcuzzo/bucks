@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"bucks/internal/analyst"
 	"bucks/internal/channel"
@@ -16,21 +19,48 @@ import (
 	"bucks/internal/summary"
 )
 
+const (
+	summaryStateAvailable   = "available"
+	summaryStateUnavailable = "unavailable"
+)
+
+type summaryOptions struct {
+	strict   bool
+	jsonMode bool
+}
+
+type summaryJSONOutput struct {
+	SummaryState    string `json:"summary_state"`
+	Summary         string `json:"summary,omitempty"`
+	Backend         string `json:"backend,omitempty"`
+	Downgraded      bool   `json:"downgraded,omitempty"`
+	FailoverCount   int    `json:"failover_count,omitempty"`
+	UnverifiedCount int    `json:"unverified_count,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
 // runSummaryStdio is the production `bucks summary` entry point: it resolves the
 // backend from the SAME chat env vars (BUCKS_CHAT_BASEURL/_KEY/_MODEL) and writes a
-// plain-English account summary to stdout. With no backend it prints a clear message
-// and exits 0 — it never crashes for lack of an LLM.
+// plain-English account summary to stdout. In default interactive mode, an
+// unavailable backend prints a clear message and exits 0 — it never crashes for
+// lack of an LLM. Opt-in `--strict` exits non-zero when summary output is
+// unavailable; `--json` emits machine-readable output with `summary_state`.
 func runSummaryStdio(args []string) error {
 	fs := flag.NewFlagSet("summary", flag.ContinueOnError)
 	configPath := fs.String("config", summaryConfigPath(), "path to the BUCKS config file")
+	strict := fs.Bool("strict", false, "exit non-zero when summary output is unavailable")
+	jsonMode := fs.Bool("json", false, "emit machine-readable JSON output including summary_state")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runSummaryFromConfig(
+	return runSummaryFromConfigWithOptions(
 		summaryOutput,
 		summaryBackends,
 		*configPath,
 		summaryPassphrase(),
+		summaryOptions{strict: *strict, jsonMode: *jsonMode},
 		summarySecretOptions()...,
 	)
 }
@@ -79,37 +109,89 @@ func envSummaryBackends() ([]analyst.Backend, error) {
 // clear message and exits 0. in/out + factory are injected so the default suite
 // drives the real entry point with a mock backend (offline).
 func runSummary(out io.Writer, newBackends backendsFactory, snap snapshot) error {
+	return runSummaryWithOptions(out, newBackends, snap, summaryOptions{})
+}
+
+func runSummaryWithOptions(out io.Writer, newBackends backendsFactory, snap snapshot, opts summaryOptions) error {
 	backends, err := newBackends()
 	if err != nil {
 		return fmt.Errorf("summary: %w", err)
 	}
 	if len(backends) == 0 {
-		fmt.Fprint(out, noBackendMessage("summary"))
-		return nil
+		return writeSummaryUnavailable(out, opts, "no_backend_configured", noBackendMessage("summary"), errors.New("no LLM backend configured"))
 	}
-	return runSummaryWithBackends(out, backends, snap)
+	return runSummaryWithBackends(out, backends, snap, opts)
 }
 
 func runSummaryFromConfig(out io.Writer, newBackends backendsFactory, configPath, passphrase string, secretOpts ...secrets.Option) error {
+	return runSummaryFromConfigWithOptions(out, newBackends, configPath, passphrase, summaryOptions{}, secretOpts...)
+}
+
+func runSummaryFromConfigWithOptions(out io.Writer, newBackends backendsFactory, configPath, passphrase string, opts summaryOptions, secretOpts ...secrets.Option) error {
 	backends, err := newBackends()
 	if err != nil {
 		return fmt.Errorf("summary: %w", err)
 	}
 	if len(backends) == 0 {
-		fmt.Fprint(out, noBackendMessage("summary"))
-		return nil
+		return writeSummaryUnavailable(out, opts, "no_backend_configured", noBackendMessage("summary"), errors.New("no LLM backend configured"))
 	}
 	snap, err := loadSummarySnapshot(configPath, passphrase, secretOpts...)
 	if err != nil {
 		return fmt.Errorf("summary: load saved setup: %w", err)
 	}
-	return runSummaryWithBackends(out, backends, snap)
+	return runSummaryWithBackends(out, backends, snap, opts)
 }
 
-func runSummaryWithBackends(out io.Writer, backends []analyst.Backend, snap snapshot) error {
+func writeSummaryJSON(out io.Writer, payload summaryJSONOutput) error {
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(payload)
+}
+
+func writeSummaryUnavailable(out io.Writer, opts summaryOptions, reason, message string, cause error) error {
+	if opts.jsonMode {
+		payload := summaryJSONOutput{
+			SummaryState: summaryStateUnavailable,
+			Reason:       reason,
+			Message:      strings.TrimSpace(message),
+		}
+		if cause != nil {
+			payload.Error = cause.Error()
+		}
+		if err := writeSummaryJSON(out, payload); err != nil {
+			return fmt.Errorf("summary: encode json: %w", err)
+		}
+	} else {
+		fmt.Fprint(out, message)
+	}
+	if opts.strict {
+		if cause != nil {
+			return fmt.Errorf("summary: unavailable: %w", cause)
+		}
+		return errors.New("summary: unavailable")
+	}
+	return nil
+}
+
+func runSummaryWithBackends(out io.Writer, backends []analyst.Backend, snap snapshot, opts summaryOptions) error {
 	s, err := summary.SummarizeAccount(context.Background(), backends, snap.report, snap.mode, snap.halted)
 	if err != nil {
-		return fmt.Errorf("summary: %w", err)
+		friendly := fmt.Sprintf("bucks summary: summary backend is currently unavailable (%v).\n", err)
+		return writeSummaryUnavailable(out, opts, "backend_unavailable", friendly, err)
+	}
+	if opts.jsonMode {
+		payload := summaryJSONOutput{
+			SummaryState:    summaryStateAvailable,
+			Summary:         s.Text,
+			Backend:         s.Backend,
+			Downgraded:      s.Downgraded(),
+			FailoverCount:   len(s.Failovers),
+			UnverifiedCount: len(s.Unverified()),
+		}
+		if err := writeSummaryJSON(out, payload); err != nil {
+			return fmt.Errorf("summary: encode json: %w", err)
+		}
+		return nil
 	}
 	fmt.Fprintln(out, s.Text)
 	// Surface routing + honesty provenance: a downgrade and any unbacked figure are
